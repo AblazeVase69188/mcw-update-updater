@@ -1,0 +1,17 @@
+# 本地配置：含机器人密码，绝不提交
+config.json
+config.local.json
+
+# 登录 cookie 缓存：等价于账号凭据
+session.cookies.txt
+cookies.txt
+
+# 批次工作目录：wiki 正文、个人检查记录、pages.zip
+batches/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/

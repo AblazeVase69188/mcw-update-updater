@@ -1,0 +1,43 @@
+{
+    "live_api": "https://zh.minecraft.wiki/api.php",
+    "user_agent": "",
+    "templates": [
+        "In update",
+        "In dev",
+        "Upcoming",
+        "InUpcoming",
+        "INUpcoming",
+        "Added in development",
+        "In development",
+        "Snapshot",
+        "Until",
+        "InUntil",
+        "INUntil",
+        "Removed in development",
+        "Removed in snapshot",
+        "Experimental",
+        "In exp",
+        "Experimental in development"
+    ],
+    "categories": [
+        "Category:Java版即将到来/26.4",
+        "Category:基岩版即将到来/26.70",
+        "Category:Java版即将移除/26.4",
+        "Category:基岩版即将移除/26.70",
+        "Category:实验性内容/2026 年第 4 次更新"
+    ],
+    "namespaces": [0],
+    "edit_summary": "mcwfix：同步开发版标记内容",
+    "sandbox_target": "User:{user}/沙盒",
+    "batch_size": 20,
+    "delay": 0.3,
+    "maxlag": 5,
+    "accounts": {
+        "live": {
+            "user": "",
+            "password": ""
+        }
+    },
+    "auto_login": true,
+    "proxy": "auto"
+}
