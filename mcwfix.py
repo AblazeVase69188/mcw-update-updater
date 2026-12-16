@@ -40,6 +40,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcwfix_net import ApiClient, ApiError, CloudflareBlocked, NetError  # noqa: E402
+import mcwfix_review as MR  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = os.path.join(HERE, "config.json")
@@ -674,6 +675,33 @@ class Wiki:
                     "timestamp": rev.get("timestamp", "") if rev else "",
                     "user": rev.get("user", "") if rev else "",
                     "comment": rev.get("comment", "") if rev else "",
+                }
+            time.sleep(self.cfg["delay"])
+        return info
+
+    def current_contents(self, pageids):
+        """批量取当前修订的完整内容：{pageid: {title,revid,...,content}}（50 页/次）。"""
+        info = {}
+        ids = [str(i) for i in pageids]
+        for i in range(0, len(ids), 50):
+            chunk = ids[i:i + 50]
+            d = self.call({
+                "action": "query", "prop": "revisions",
+                "rvprop": "ids|timestamp|user|comment|content|size",
+                "rvslots": "main", "pageids": "|".join(chunk),
+                "format": "json", "formatversion": "2",
+            })
+            for pg in d.get("query", {}).get("pages", []):
+                if pg.get("missing") or pg.get("invalid"):
+                    info[pg.get("pageid")] = {"missing": True, "title": pg.get("title", "")}
+                    continue
+                rev = (pg.get("revisions") or [{}])[0] or {}
+                info[pg["pageid"]] = {
+                    "missing": False, "title": pg.get("title"),
+                    "revid": rev.get("revid"), "timestamp": rev.get("timestamp", ""),
+                    "user": rev.get("user", ""), "comment": rev.get("comment", ""),
+                    "size": rev.get("size"),
+                    "content": ((rev.get("slots") or {}).get("main") or {}).get("content", ""),
                 }
             time.sleep(self.cfg["delay"])
         return info
@@ -2120,6 +2148,335 @@ def preserve_header(text):
 # --------------------------------------------------------------------------- #
 # 命令：login
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 命令：review（发布后改动检查，保守初筛）
+# --------------------------------------------------------------------------- #
+SEV_LABEL = {"hard": "硬报", "soft": "软提示", "manual": "人工复核", "suppressed": "已豁免"}
+
+
+def _review_parse_since(text):
+    s = str(text).strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        d = _dt.datetime.fromisoformat(s)
+    except ValueError:
+        raise SystemExit("看不懂的 --since 时间：%r（请用 ISO 8601，如 2026-12-08T16:00:00Z）" % text)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=_dt.timezone.utc)
+        p("· --since 没带时区，按 UTC 处理：%s" % d.isoformat())
+    return d
+
+
+def _review_pick_check_before(batch, cutoff):
+    """在批次目录里挑文件名时间 ≤ cutoff 的最近 check-*.json（文件名为本地时间）。"""
+    local_tz = _dt.datetime.now().astimezone().tzinfo
+    cands = []
+    try:
+        names = os.listdir(batch.dir)
+    except OSError:
+        return None
+    for fn in names:
+        if not (fn.startswith("check-") and fn.endswith(".json")):
+            continue
+        try:
+            t = _dt.datetime.strptime(fn[len("check-"):-len(".json")], "%Y%m%d-%H%M%S")
+        except ValueError:
+            continue
+        if t.replace(tzinfo=local_tz) <= cutoff:
+            cands.append((t, fn))
+    if not cands:
+        return None
+    return max(cands)[1]
+
+
+def _review_revids_from_check(path):
+    """从 check-*.json 取每页 revid：cur_revid or base_revid。{str(pageid): int}"""
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict):
+        data = data.get("pages") or data.get("items") or []
+    out = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pageid")
+        rid = item.get("cur_revid") or item.get("base_revid")
+        if pid is not None and rid:
+            try:
+                out[str(pid)] = int(rid)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _review_say(args, msg):
+    if getattr(args, "json", False):
+        print(msg, file=sys.stderr, flush=True)
+    else:
+        p(msg)
+
+
+def _review_fetch_contents(w, b, ids, log):
+    """按 revid 批量取内容（50 个/次），带本地缓存。返回 ({revid:int: text}, cached)"""
+    ids = sorted({int(x) for x in ids if x})
+    if not ids:
+        return {}, True
+    h = hashlib.sha1((",".join(str(x) for x in ids)).encode("ascii")).hexdigest()[:12]
+    cpath = os.path.join(b.dir, "baseline", "revids-%s.json" % h)
+    data = None
+    if os.path.exists(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except Exception:
+            data = None
+    if isinstance(data, dict) and all(str(x) in data for x in ids):
+        log("  基线内容：命中缓存 %s（%d 个修订）" % (os.path.relpath(cpath, b.dir), len(ids)))
+        return {int(k): v for k, v in data.items()}, True
+    log("  基线内容：按 revid 批量拉取 %d 个修订（每批 50 个）……" % len(ids))
+    got = w.contents_by_revids(ids)
+    out = {}
+    for rid in ids:
+        txt = got.get(rid)
+        if txt is not None:
+            out[rid] = txt
+    write_text(cpath, json.dumps({str(k): v for k, v in out.items()}, ensure_ascii=False))
+    return out, False
+
+
+def _review_revids_at_time(w, pageids, cutoff):
+    """逐页取 cutoff 时刻之前的最后修订 revid（单页查询限制，仅兜底用）。"""
+    iso = cutoff.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = {}
+    for n, pid in enumerate(pageids):
+        try:
+            d = w.call({
+                "action": "query", "prop": "revisions", "rvprop": "ids|timestamp",
+                "rvslots": "main", "pageids": str(pid), "rvstart": iso, "rvdir": "older",
+                "rvlimit": "1", "format": "json", "formatversion": "2",
+            })
+            pgs = d.get("query", {}).get("pages", [])
+            rev = ((pgs[0].get("revisions") if pgs else None) or [{}])[0] or {}
+            if rev.get("revid"):
+                out[str(pid)] = int(rev["revid"])
+        except Exception as exc:
+            p("  [警告] 回取 %s 的基线修订失败：%s" % (pid, exc))
+        if (n + 1) % 50 == 0:
+            p("  ……回取基线 revid %d/%d" % (n + 1, len(pageids)))
+        time.sleep(0.05)
+    return out
+
+
+def cmd_review(args, cfg):
+    b = require_batch(args.name, cfg)
+    manifest = b.manifest
+    alias_map = manifest.get("alias_map") or {}
+    if not alias_map:
+        alias_map = {norm_tpl_name(x): x for x in DEFAULT_TEMPLATES}
+    try:
+        rel = MR.build_release_ctx(cfg, getattr(args, "released", None))
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+    pages = list(b.pages().items())
+    if getattr(args, "only", None):
+        want = set(args.only)
+        pages = [(pid, pg) for pid, pg in pages if pg["title"] in want]
+    if getattr(args, "limit", None):
+        pages = pages[:args.limit]
+    if not pages:
+        raise SystemExit("没有符合条件的页面。")
+
+    old_map, new_map, meta = {}, {}, {}
+    if args.local:
+        for pid, pg in pages:
+            old_map[pid] = b.base_text(pg)
+            new_map[pid] = b.local_text(pg)
+            meta[pid] = {}
+        mode_desc = "本地 base/ → pages/"
+        baseline_desc = "batches/%s/base/（本地；已 apply 的页 base 已被推进）" % args.name
+    else:
+        api = cfg["live_api"]
+        w = open_wiki(api, cfg, args, write=False)
+        try:
+            _review_say(args, "== 拉取 wiki 当前最新修订（%d 页，每批 50 页）…… ==" % len(pages))
+            newinfo = w.current_contents([int(pid) for pid, _pg in pages])
+            for pid, pg in pages:
+                info = newinfo.get(int(pid))
+                if info and not info.get("missing"):
+                    new_map[pid] = info.get("content", "")
+                    meta[pid] = {
+                        "revid": info.get("revid"), "user": info.get("user", ""),
+                        "comment": info.get("comment", ""), "timestamp": info.get("timestamp", ""),
+                        "title": info.get("title") or pg["title"],
+                    }
+                else:
+                    meta[pid] = {"missing": True, "title": pg["title"]}
+
+            revids = {}
+            cutoff = None
+            check_file = None
+            if getattr(args, "baseline_from_check", None):
+                cf = args.baseline_from_check
+                cands = [cf, os.path.join(b.dir, cf), os.path.join(b.dir, os.path.basename(cf))]
+                check_file = next((x for x in cands if os.path.exists(x)), None)
+                if not check_file:
+                    raise SystemExit("找不到基线快照文件：%s" % cf)
+                revids = {str(k): int(v) for k, v in _review_revids_from_check(check_file).items()}
+                baseline_desc = "check 快照 %s（revid 批量取内容）" % os.path.basename(check_file)
+            elif getattr(args, "since", None):
+                cutoff = _review_parse_since(args.since)
+                auto = _review_pick_check_before(b, cutoff)
+                if auto:
+                    check_file = os.path.join(b.dir, auto)
+                    revids = {str(k): int(v) for k, v in _review_revids_from_check(check_file).items()}
+                    baseline_desc = "check 快照 %s（自动选用 ≤ %s 的最近快照，revid 批量取内容）" % (
+                        auto, cutoff.isoformat())
+                else:
+                    baseline_desc = "按时间点 %s 逐页回取最后修订" % cutoff.isoformat()
+
+            if check_file and revids:
+                _review_say(args, "  基线来源：%s" % baseline_desc)
+                ids = {revids.get(str(pid)) for pid, _pg in pages if revids.get(str(pid))}
+                got, _cached = _review_fetch_contents(w, b, ids, lambda m: _review_say(args, m))
+                for pid, pg in pages:
+                    rid = revids.get(str(pid))
+                    if rid and rid in got:
+                        old_map[pid] = got[rid]
+                    else:
+                        old_map[pid] = b.base_text(pg)
+            elif cutoff:
+                _review_say(args, "== 逐页回取 %s 之前的最后修订（%d 页，较慢）…… ==" % (args.since, len(pages)))
+                revids = _review_revids_at_time(w, [int(pid) for pid, _pg in pages], cutoff)
+                ids = {int(v) for v in revids.values() if v}
+                got, _cached = _review_fetch_contents(w, b, ids, lambda m: _review_say(args, m))
+                for pid, pg in pages:
+                    rid = revids.get(str(pid))
+                    old_map[pid] = got.get(rid) if rid and rid in got else b.base_text(pg)
+            else:
+                for pid, pg in pages:
+                    old_map[pid] = b.base_text(pg)
+                baseline_desc = "本地 base/（未指定 --since / --baseline-from-check；可能已被 apply 推进）"
+                _review_say(args, "提示：未指定基线来源，使用本地 base/ 作为旧文本；如需发布时点基线请加 --since 或 --baseline-from-check。")
+        finally:
+            w.close()
+        mode_desc = "wiki 最新修订 vs 发布前基线"
+
+    inspected = changed_n = 0
+    skipped = []
+    results = []
+    hard = soft = manual = suppressed_n = 0
+    threshold = getattr(args, "content_threshold", 0.65)
+    if threshold is None:
+        threshold = 0.65
+    for pid, pg in pages:
+        title = (meta.get(pid) or {}).get("title") or pg["title"]
+        old = old_map.get(pid)
+        new = new_map.get(pid)
+        if old is None or new is None:
+            skipped.append((title, "缺少旧文本" if old is None else "页面已不存在或取不到新文本"))
+            continue
+        inspected += 1
+        if old != new:
+            changed_n += 1
+        issues, sups = MR.review_page(title, old, new, rel, alias_map, threshold)
+        for it in issues:
+            sev = it.get("severity")
+            if sev == "hard":
+                hard += 1
+            elif sev == "manual":
+                manual += 1
+            else:
+                soft += 1
+        suppressed_n += len(sups)
+        if issues or (getattr(args, "show_suppressed", False) and sups):
+            rec = {"pageid": int(pid), "title": title,
+                   "revid": (meta.get(pid) or {}).get("revid"),
+                   "user": (meta.get(pid) or {}).get("user", ""),
+                   "comment": (meta.get(pid) or {}).get("comment", ""),
+                   "issues": issues}
+            if getattr(args, "show_suppressed", False) and sups:
+                rec["suppressed"] = sups
+            results.append(rec)
+
+    stats = {"pages": inspected, "changed": changed_n, "skipped": len(skipped),
+             "hard": hard, "soft": soft, "manual": manual, "suppressed": suppressed_n}
+    report = {
+        "batch": args.name, "time": now(), "mode": "local" if args.local else "online",
+        "baseline": baseline_desc, "mode_desc": mode_desc,
+        "released": {"je": sorted(rel["released"]["je"]), "be": sorted(rel["released"]["be"]),
+                     "drops": sorted(rel["released_drops"])},
+        "stats": stats, "pages": results,
+    }
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    md_path = os.path.join(b.dir, "review-%s.md" % stamp)
+    js_path = os.path.join(b.dir, "review-%s.json" % stamp)
+
+    md = ["# review %s（发布后改动检查）" % args.name, "",
+          "- 时间：%s" % report["time"],
+          "- 模式：%s" % mode_desc,
+          "- 基线：%s" % baseline_desc,
+          "- 已发布：JE %s；BE %s" % ("、".join(sorted(rel["released"]["je"])) or "—",
+                                   "、".join(sorted(rel["released"]["be"])) or "—"),
+          "- 检查 %d 页（有改动 %d 页，跳过 %d 页）：硬报 %d / 软提示 %d / 人工复核 %d / 已豁免 %d"
+          % (inspected, changed_n, len(skipped), hard, soft, manual, suppressed_n), ""]
+    for rec in results:
+        if not rec.get("issues") and not rec.get("suppressed"):
+            continue
+        rev = (" r%s %s" % (rec.get("revid"), rec.get("user") or "")).rstrip() if rec.get("revid") else ""
+        md.append("## %s%s" % (rec["title"], rev))
+        md.append("")
+        for it in rec.get("issues", []):
+            md.append("- **[%s %s]** %s" % (it["rule"], SEV_LABEL.get(it["severity"], it["severity"]), it["message"]))
+            if it.get("detail"):
+                md.append("  - %s" % re.sub(r"\s+", " ", it["detail"]))
+        for it in rec.get("suppressed", []):
+            md.append("- [%s 已豁免] %s" % (it["rule"], it["message"]))
+            if it.get("detail"):
+                md.append("  - %s" % re.sub(r"\s+", " ", it["detail"]))
+        md.append("")
+    for title, why in skipped:
+        md.append("- （跳过）%s：%s" % (title, why))
+    write_text(md_path, "\n".join(md) + "\n")
+    write_text(js_path, json.dumps(report, ensure_ascii=False, indent=1))
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+    else:
+        p("")
+        p("== review %s ==" % args.name)
+        p("模式：%s" % mode_desc)
+        p("基线：%s" % baseline_desc)
+        p("已发布版本：JE %s；BE %s" % ("、".join(sorted(rel["released"]["je"])) or "—",
+                                   "、".join(sorted(rel["released"]["be"])) or "—"))
+        p("检查 %d 页（有改动 %d 页，跳过 %d 页）：硬报 %d / 软提示 %d / 人工复核 %d / 已豁免 %d"
+          % (inspected, changed_n, len(skipped), hard, soft, manual, suppressed_n))
+        shown = 0
+        max_print = getattr(args, "max_print", 200)
+        for rec in results:
+            if shown >= max_print:
+                p("……（还有更多条目，见报告文件）")
+                break
+            shown += 1
+            rev = ("  r%s %s" % (rec.get("revid"), rec.get("user") or "")).rstrip() if rec.get("revid") else ""
+            p("")
+            p("── %s%s" % (rec["title"], rev))
+            for it in rec.get("issues", []):
+                p("  [%s %s] %s" % (it["rule"], SEV_LABEL.get(it["severity"], it["severity"]), it["message"]))
+                if it.get("detail"):
+                    p("      " + re.sub(r"\s+", " ", it["detail"])[:400])
+            if getattr(args, "show_suppressed", False):
+                for it in rec.get("suppressed", []):
+                    p("  [%s 已豁免] %s" % (it["rule"], it.get("detail", "")[:240]))
+        for title, why in skipped:
+            p("  （跳过）%s：%s" % (title, why))
+        p("")
+        p("报告：%s" % os.path.relpath(md_path, HERE))
+        p("      %s" % os.path.relpath(js_path, HERE))
+    if getattr(args, "fail_on_issue", False) and hard > 0:
+        raise SystemExit(3)
+
+
 def cmd_login(args, cfg):
     api = cfg["live_api"]
     w = Wiki(api, cfg, args, auto_login=False)
@@ -2256,6 +2613,25 @@ def build_parser():
     s.add_argument("--summary")
     s.add_argument("--yes", action="store_true")
 
+    s = sub.add_parser("review", help="检查发布后标记改动（保守初筛，不写 wiki）")
+    s.add_argument("--name", required=True)
+    s.add_argument("--local", action="store_true", help="离线检查：base/ → pages/")
+    s.add_argument("--anon", action="store_true", help="在线模式按匿名运行（默认登录）")
+    s.add_argument("--since", default=None,
+                   help="发布时点（ISO 8601，如 2026-12-08T16:00:00Z）：取该时点前的最后修订为基线")
+    s.add_argument("--baseline-from-check", default=None,
+                   help="用 check-*.json 快照里的 revid 作为基线（cur_revid or base_revid）")
+    s.add_argument("--only", nargs="*", help="只检查这些标题")
+    s.add_argument("--limit", type=int)
+    s.add_argument("--released", default=None,
+                   help="已发布版本，如 \"2026-d4\" 或 \"JE 26.4,BE 26.70\"（默认读 config.json 的 released）")
+    s.add_argument("--content-threshold", type=float, default=0.65,
+                   help="正文保留判定的最低 bigram 覆盖率（默认 0.65）")
+    s.add_argument("--max-print", type=int, default=200, help="终端最多逐页打印多少条（默认 200）")
+    s.add_argument("--show-suppressed", action="store_true", help="显示已按作用域豁免的项")
+    s.add_argument("--json", action="store_true", help="把完整结果以 JSON 打到标准输出")
+    s.add_argument("--fail-on-issue", action="store_true", help="有硬报时退出码 3")
+
     s = sub.add_parser("login", help="登录主站并缓存 cookie")
     return ap
 
@@ -2288,6 +2664,8 @@ def main(argv=None):
         cmd_apply(args, cfg)
     elif args.cmd == "sandbox":
         cmd_sandbox(args, cfg)
+    elif args.cmd == "review":
+        cmd_review(args, cfg)
     elif args.cmd == "login":
         cmd_login(args, cfg)
 

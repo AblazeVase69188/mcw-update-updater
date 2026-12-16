@@ -482,6 +482,7 @@ python mcwfix.py --proxy http://127.0.0.1:7890 probe   # 指定代理（如 Clas
 ```
 mcw-update-updater/
 ├── mcwfix.py              主程序
+├── mcwfix_review.py       review 的规则层（版本/标记解析、对照表、作用域、正文匹配）
 ├── mcwfix_net.py          传输层（纯 HTTP，keep-alive 复用 + 代理探测）
 ├── config.example.json    配置模板（提交进仓库）
 ├── config.json            你自己的配置，含账号密码（gitignored）
@@ -516,3 +517,51 @@ mcw-update-updater/
 | `rebase --resolved` | 解决冲突后推进基线 |
 | `--page N` / `--per-page N` / `--no-pager` | diff 定位与分屏 |
 | `--verbose` | 打印更多过程信息 |
+
+---
+
+## 11. review —— 发布后改动保守检查
+
+正式版发布后，对照发布前基线检查本批次所有有标记的页面有没有改错。
+不自动改写、不写 wiki，只输出「硬报 / 软提示 / 人工复核」清单；**误报可接受，尽量不漏报**。
+
+```bash
+# 在线：发布前基线 → wiki 当前最新修订（不限定改动人）
+python mcwfix.py review --name 26.4 --since 2026-12-08T16:00:00Z
+
+# 指定基线快照（check-*.json 里的 cur_revid or base_revid，按 revids 50 个/批取内容）
+python mcwfix.py review --name 26.4 --baseline-from-check check-20261208-235828.json
+
+# 离线：只比较本地 base/ → pages/（不联网；已 apply 的页 base 已推进，diff 为空）
+python mcwfix.py review --name 26.4 --local
+
+# 常用选项
+[--only 页面A 页面B] [--limit N] [--released "2026-d4" | "JE 26.4,BE 26.70"]
+[--content-threshold 0.65] [--show-suppressed] [--json] [--fail-on-issue]
+```
+
+- 在线读默认登录，`--anon` 可匿名；结果写 `batches/<批次>/review-<时间>.md` 与 `.json`，`--fail-on-issue` 有硬报时退出码 3。
+- 基线来源优先级：`--baseline-from-check` > `--since`（自动选批次目录里文件名时间 ≤ 发布时点的最近 `check-*.json`；没有快照时逐页按 `rvstart` 回取）> 本地 `base/`。
+- 基线内容按 `revids` 批量取（50 个/次），缓存到 `batches/<批次>/baseline/revids-<哈希>.json`；305 页 7 次请求约 6 秒。
+- `config.json` 需要 `drops`（各次 drop 的 JE/BE 版本号）和 `released`（已发布的 drop 或 `JE 26.4`/`BE 26.70`），可由 `--released` 覆盖。
+- 版本写法 `26d4`、`26d4 2`、`drop 4 2026`、`drop 4 2026 2` 统一折叠为 `2026-d4`（JE 26.4 + BE 26.70）；年份 ≥26、第 1–4 次 drop。
+
+### 规则
+
+| 编号 | 说明 | 级别 |
+| --- | --- | --- |
+| R1 | 残留已发布版本标记 | 硬报 |
+| R2 | 未发布版本标记丢失（如 `be 27.0`、`future`） | 硬报 |
+| R3 | 应保留的正文疑似丢失（归一化 + bigram 覆盖率） | 硬报（歧义形态为软提示） |
+| R4 | 失效内容疑似残留（`Until` / `In update\|t=unt`） | 硬报 |
+| R5 | 疑似缺少 `only/in/exclusive` 平台限定，或正文被改写无法确认 | 软提示（确定性形态硬报） |
+| R6 | 疑似误加 `only`（两版都有的内容） | 软提示 |
+| M1 | 涉及 `Experimental` / `In exp` / `Experimental in development` | 人工复核 |
+
+平台作用域判定（只在明确匹配同一平台时豁免）：
+- `only` 无 `for` 只看正文**后面**的 `X{{only|be}}`；带 `for=` 认模板内包裹；
+- `in` 只在**同一行**往前找最近一个 `{{in|...}}`；
+- `exclusive`：`section=1` 只在正文所在**同一标题段落**（`== ... ==` 到下一个标题）内往前找（允许夹 `{{main|...}}` 等 hatnote）；跨标题后只认导言里不带 `section` 的页面级 `exclusive`；
+- 页面标题含「Java版」/「基岩版」整页有效；不匹配裸 `JE`/`BE`。
+
+已知局限：作用域与正文匹配是启发式的；`Until` 仅单版本无 `o=`、`Upcoming` 仅单版本无 `o=` 等形态语义有歧义，只给软提示；`Experimental` 家族不做自动判定。
