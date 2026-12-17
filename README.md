@@ -289,6 +289,7 @@ python mcwfix.py diff --name 26.4 [--only 页面A 页面B] [--sort pageid|marker
 
 ```bash
 python mcwfix.py apply --name 26.4 --site live [--only ...] [--limit N]
+                       [--sort default|unicode|pageid|random|markers] [--reverse] [--seed S]
                        [--confirm] [--summary "摘要，支持 {batch} {title}"] [--yes]
                        [--allow-create] [--bot] [--interval 1.0]
                        [--no-verify] [--no-lint]
@@ -317,6 +318,30 @@ python mcwfix.py apply --name 26.4 --site live [--only ...] [--limit N]
 - 页面被移动时自动按当前标题提交，并打印提示。
 - 提交前逐页跑 `lint` 语法检查，不通过就跳过（`--no-lint` 关闭）。
 - 结果写 `apply-<时间>.md`。
+
+#### 提交顺序（`--sort` / `--reverse` / `--seed`）
+
+不传 `--sort` 时保持默认：`manifest.json` 里 `pages` 的插入顺序（= `fetch` 时按分类分块、块内按 wiki 分类成员序）。可用值：
+
+| `--sort` | 顺序 |
+| --- | --- |
+| `default` | manifest 插入顺序（默认） |
+| `unicode` | 全批按标题 Unicode 码点升序（跨分类，不再分块） |
+| `pageid` | 按 pageid 升序 |
+| `markers` | 按标记数从多到少；数量相同按 pageid 升序 |
+| `random` | 固定种子打散（见下） |
+
+```bash
+python mcwfix.py apply --name 26.4 --site live --sort markers --yes
+python mcwfix.py apply --name 26.4 --site live --sort unicode --reverse --yes   # 码点降序
+python mcwfix.py apply --name 26.4 --site live --sort random --limit 20 --yes   # 固定种子前 20 页
+python mcwfix.py apply --name 26.4 --site live --sort random --seed 2026 --yes  # 换个种子
+```
+
+- `--reverse` 把上面任一结果整体倒序；`--sort markers --reverse` 即标记数从少到多。
+- 排序位置：在「本地已改 → `--only` → 去掉 `state.json` 已提交 → **排序** → `--limit` → revid 冲突检查」之后才提交。所以 `--limit N` 取的是排序后的前 N 页，冲突跳过的页不影响剩余相对顺序；dry-run 的 `[待提交]` 清单、`--confirm` 逐页提示和 `apply-<时间>.md` 都按该顺序，日志里会记一行「提交顺序」。
+- `random` 不是对当前列表 shuffle，而是按 `sha1("种子:pageid")` 升序：默认种子固定为 `mcwfix`，所以同一批次反复跑、或中断后重跑（部分页已在 `state.json` 里记为已提交而被过滤）、或加 `--limit` 截子集，剩余页面的相对顺序都不变，每次结果完全可复现。要另一种随机顺序就传 `--seed 任意字符串`。
+- `report` / `diff` / `lint` 的 `--sort` 不变（仍是 `pageid` / `markers` / `title`）。
 
 #### 每次编辑会发哪些请求（会不会拖慢节奏）
 
@@ -512,7 +537,8 @@ mcw-update-updater/
 | `--confirm` | 逐页确认后提交 |
 | `--no-verify` | 保存后不回读校验 |
 | `--no-lint` | 提交前不跑语法检查 |
-| `--sort` | 排序：pageid（默认）/ markers / title |
+| `--sort` | 排序：pageid（默认）/ markers / title；`apply` 另有 default / unicode / pageid / random / markers |
+| `--reverse` / `--seed` | `apply` 排序反向 / random 排序种子（默认固定 `mcwfix`） |
 | `rebase` | 把线上新版本三方合并进本地（不写 wiki） |
 | `rebase --resolved` | 解决冲突后推进基线 |
 | `--page N` / `--per-page N` / `--no-pager` | diff 定位与分屏 |

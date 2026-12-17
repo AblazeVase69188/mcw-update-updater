@@ -1877,6 +1877,37 @@ def rebase_resolve(b, w, pages, args):
 # --------------------------------------------------------------------------- #
 # 命令：apply
 # --------------------------------------------------------------------------- #
+DEFAULT_RANDOM_SEED = "mcwfix"   # random 排序的固定默认种子（同批次同种子 → 同顺序）
+ORDER_MODES = ("default", "unicode", "pageid", "random", "markers")
+
+
+def order_pages(pages, mode="default", reverse=False, seed=None):
+    """按 mode 重排待提交页面；返回新列表，不改动传入列表。
+
+    default  : 保持传入顺序（即 manifest 的插入顺序 = fetch 抓取顺序）
+    unicode  : 全批按标题 Unicode 码点升序（跨分类，不再分块）
+    pageid   : 按 pageid 升序
+    markers  : 按标记数从多到少，数量相同按 pageid 升序
+    random   : 按 sha1(seed:pageid) 升序，种子默认固定值；用哈希键而不是 shuffle，
+               保证断点续跑、--limit 截取子集时剩余页面的相对顺序不变
+    reverse  : True 时把上述结果整体倒序
+    """
+    if mode == "unicode":
+        out = sorted(pages, key=lambda p: p["title"])
+    elif mode == "pageid":
+        out = sorted(pages, key=lambda p: int(p["pageid"]))
+    elif mode == "markers":
+        out = sorted(pages, key=lambda p: (-len(p.get("markers") or []), int(p["pageid"])))
+    elif mode == "random":
+        sec = DEFAULT_RANDOM_SEED if seed is None else str(seed)
+        out = sorted(pages, key=lambda p: (
+            hashlib.sha1(("%s:%s" % (sec, p["pageid"])).encode("utf-8")).hexdigest(),
+            int(p["pageid"])))
+    else:
+        out = list(pages)
+    return list(reversed(out)) if reverse else out
+
+
 def cmd_apply(args, cfg):
     b = require_batch(args.name, cfg)
     site = args.site          # argparse 里是 required=True
@@ -1889,10 +1920,19 @@ def cmd_apply(args, cfg):
         want = {t.strip() for t in args.only}
         pages = [pg for pg in pages if pg["title"] in want]
     pending = [pg for pg in pages if not b.state_of(pg, site).get("revid")]
+    sort_mode = getattr(args, "sort", None) or "default"
+    use_reverse = bool(getattr(args, "reverse", False))
+    seed = getattr(args, "seed", None)
+    # 排序在 --limit 之前：--limit N 取的是排序后的前 N 页
+    pending = order_pages(pending, sort_mode, reverse=use_reverse, seed=seed)
     if args.limit:
         pending = pending[:args.limit]
 
     p("== 提交到 %s（%s）==" % (site, api))
+    order_note = sort_mode + ("（反向）" if use_reverse else "")
+    if sort_mode == "random":
+        order_note += "，seed=%s" % (DEFAULT_RANDOM_SEED if seed is None else seed)
+    p("提交顺序：%s" % order_note)
     p("身份：%s　本地有改动的页面：%d 个（其中待提交 %d 个）"
       % (ui.get("name") + ("（匿名）" if ui.get("anon") else "（已登录）"),
          len(pages), len(pending)))
@@ -2038,7 +2078,8 @@ def cmd_apply(args, cfg):
     write_report(b)
 
     md = ["# 批次 %s 提交结果" % args.name, "", "- 时间：%s" % now(),
-          "- 站点：`%s`" % api, "- 成功 %d / 失败或跳过 %d" % (ok, err), "",
+          "- 站点：`%s`" % api, "- 提交顺序：%s" % order_note,
+          "- 成功 %d / 失败或跳过 %d" % (ok, err), "",
           "| 页面 | 结果 | 修订 |", "| --- | --- | --- |"]
     for e in log:
         md.append("| %s | %s | %s |" % (e["title"], e["result"],
@@ -2591,6 +2632,12 @@ def build_parser():
                    help="提交目标，必填：live（主站）。写操作不留默认值，防手滑")
     s.add_argument("--only", nargs="*")
     s.add_argument("--limit", type=int)
+    s.add_argument("--sort", choices=list(ORDER_MODES), default="default",
+                   help="提交顺序：default（manifest 顺序，默认）/ unicode（标题码点升序）/ "
+                        "pageid / random（按固定种子打散）/ markers（标记数从多到少）")
+    s.add_argument("--reverse", action="store_true", help="把 --sort 的结果整体反向")
+    s.add_argument("--seed", default=None,
+                   help="random 排序的种子（默认固定为 %s；同批次同种子顺序不变）" % DEFAULT_RANDOM_SEED)
     s.add_argument("--summary", help="编辑摘要，支持 {batch} {title}")
     s.add_argument("--yes", action="store_true", help="真正写入")
     s.add_argument("--allow-create", action="store_true")
