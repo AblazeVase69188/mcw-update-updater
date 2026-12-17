@@ -38,26 +38,34 @@ python mcwfix.py probe
 
 ```bash
 # ① 抓主站数据（只保存「源码里真的有标记」的页面）
-python mcwfix.py fetch --name 26.4
+python mcwfix.py fetch --name 26.4-26.70
 
-# ② 看清单，然后只改 batches/26.4/pages/*.txt 里的这些文件
-python mcwfix.py report --name 26.4
+# ② 看清单，然后只改 batches/26.4-26.70/pages/*.txt 里的这些文件
+python mcwfix.py report --name 26.4-26.70
 
-# ③ 改完先自检括号有没有配对，再确认「有没有人抢先编辑」
-python mcwfix.py lint  --name 26.4 --changed
-python mcwfix.py check --name 26.4
+# ③ 改完先自检
+#    lint   = 语法检查：括号 / 标签是否配对
+python mcwfix.py lint   --name 26.4-26.70 --changed
+#    review = 内容检查：对照发布前基线查有没有改错
+#             --local 只比对本地 base/ → pages/（离线）；不加则在线检查 wiki 最新修订（发布后复核也用它）
+python mcwfix.py review --name 26.4-26.70 --local
+python mcwfix.py review --name 26.4-26.70 --since 2026-12-08T16:00:00Z
 
-# ③' 别人抢先编辑了？把线上新版本合进本地（三方合并，不写 wiki）
-python mcwfix.py rebase --name 26.4
+# ③' 再确认「有没有人抢先编辑」；被抢先了就三方合并进本地（不写 wiki）
+python mcwfix.py check --name 26.4-26.70
+python mcwfix.py rebase --name 26.4-26.70
 
 # ④ 正式版发布后：先看自己改了什么
-python mcwfix.py diff --name 26.4
+python mcwfix.py diff --name 26.4-26.70
 
 # ⑤ 真写：先逐页确认跑几笔，看过 wiki 上的 diff 没问题再放手
-python mcwfix.py apply --name 26.4 --site live --yes --confirm
+#    --sort 选提交顺序：default / unicode / pageid / random / markers
+python mcwfix.py apply --name 26.4-26.70 --site live --yes --confirm
+python mcwfix.py apply --name 26.4-26.70 --site live --yes --confirm --sort markers
 
 # ⑥ 心里有底之后，全自动跑完
-python mcwfix.py apply --name 26.4 --site live --yes
+python mcwfix.py apply --name 26.4-26.70 --site live --yes
+python mcwfix.py apply --name 26.4-26.70 --site live --yes --sort markers --reverse
 ```
 
 默认分类（`config.json` 可改）：
@@ -82,6 +90,7 @@ Category:实验性内容/2026 年第 4 次更新
 | `rescan` | 不联网；指定 `--template` 时会联网解析别名（默认登录，`--anon` 可匿名） |
 | `apply --site live` | 写主站，**必须登录** |
 | `sandbox --site live` | 写主站的试验页，**必须登录** |
+| `review` | 在线模式读主站，默认登录（`--anon` 可匿名）；加 `--local` 只比对本地 `base/` → `pages/`，完全不联网 |
 | `probe` | 默认登录并报告身份；`--anon` 看匿名视角 |
 | `login` | 手动登录并缓存 cookie |
 
@@ -95,8 +104,8 @@ Category:实验性内容/2026 年第 4 次更新
 因为是主站上的真实编辑，它和 `apply` 一样要求登录；写坏了也只是你自己的子页，不影响正文。
 
 ```bash
-python mcwfix.py sandbox --name 26.4 --page 亡灵生物 --site live        # 先看 dry-run
-python mcwfix.py sandbox --name 26.4 --page 亡灵生物 --site live --yes  # 真写
+python mcwfix.py sandbox --name 26.4-26.70 --page 亡灵生物 --site live        # 先看 dry-run
+python mcwfix.py sandbox --name 26.4-26.70 --page 亡灵生物 --site live --yes  # 真写
 ```
 
 ### 关于「1232 页里只存 305 页」
@@ -169,7 +178,7 @@ python mcwfix.py fetch --name <批次名> [--cat 分类 ...] [--template 模板 
 ### report —— 只看清单
 
 ```bash
-python mcwfix.py report --name 26.4 [--template "In update"] [--version 26.70]
+python mcwfix.py report --name 26.4-26.70 [--template "In update"] [--version 26.70]
                        [--sort pageid|markers|title] [--limit 20]
 ```
 
@@ -180,7 +189,7 @@ python mcwfix.py report --name 26.4 [--template "In update"] [--version 26.70]
 ### rescan —— 不联网重扫
 
 ```bash
-python mcwfix.py rescan --name 26.4 [--template "In update" --template "Until"]
+python mcwfix.py rescan --name 26.4-26.70 [--template "In update" --template "Until"]
 ```
 
 只重读本地 `pages/*.txt` 重新统计标记与版本分布；改了模板清单或手改过文件之后用它。
@@ -188,7 +197,7 @@ python mcwfix.py rescan --name 26.4 [--template "In update" --template "Until"]
 ### lint —— 语法自检
 
 ```bash
-python mcwfix.py lint --name 26.4 [--changed] [--only 页面A 页面B] [--fail-on-issue]
+python mcwfix.py lint --name 26.4-26.70 [--changed] [--only 页面A 页面B] [--fail-on-issue]
 ```
 
 改完页面后跑一次，检查**括号与标签有没有配错**：
@@ -213,7 +222,7 @@ python mcwfix.py lint --name 26.4 [--changed] [--only 页面A 页面B] [--fail-o
 ### check —— 有没有被人编辑过
 
 ```bash
-python mcwfix.py check --name 26.4 [--max-print 40] [--rebase-clean] [--fail-on-conflict]
+python mcwfix.py check --name 26.4-26.70 [--max-print 40] [--rebase-clean] [--fail-on-conflict]
 ```
 
 - 逐页对比基线/当前修订号，输出「未变动 / 被他人编辑 / 页面已不存在 / 标题已更改」，
@@ -224,8 +233,8 @@ python mcwfix.py check --name 26.4 [--max-print 40] [--rebase-clean] [--fail-on-
 ### rebase —— 别人抢先编辑了怎么办
 
 ```bash
-python mcwfix.py rebase --name 26.4 [--only 页面A 页面B] [--yes]
-python mcwfix.py rebase --name 26.4 --resolved [--only 页面A] [--yes]
+python mcwfix.py rebase --name 26.4-26.70 [--only 页面A 页面B] [--yes]
+python mcwfix.py rebase --name 26.4-26.70 --resolved [--only 页面A] [--yes]
 ```
 
 把线上新版本合进本地，**由本地做三方合并，不碰 wiki**（写操作仍然只走 `apply`）。
@@ -243,11 +252,11 @@ python mcwfix.py rebase --name 26.4 --resolved [--only 页面A] [--yes]
 冲突标记长这样，解决完删掉三行标记即可：
 
 ```
-<<<<<<< 本地（基于 r1537507）
-| {{In update|26d4|for=[[冰晶]]}}
-=======
-| [[冰晶]]
->>>>>>> 线上 r1552579
+ <<<<<<< 本地（基于 r1537507）
+ | {{In update|26d4|for=[[冰晶]]}}
+ =======
+ | [[冰晶]]
+ >>>>>>> 线上 r1552579
 ```
 
 解决流程：
@@ -265,7 +274,7 @@ python mcwfix.py rebase --name 26.4 --resolved [--only 页面A] [--yes]
 ### diff —— 我改了哪些（分屏翻页）
 
 ```bash
-python mcwfix.py diff --name 26.4 [--only 页面A 页面B] [--sort pageid|markers|title]
+python mcwfix.py diff --name 26.4-26.70 [--only 页面A 页面B] [--sort pageid|markers|title]
                       [--per-page 8] [--page N] [--no-pager] [--max-lines 200]
 ```
 
@@ -288,7 +297,7 @@ python mcwfix.py diff --name 26.4 [--only 页面A 页面B] [--sort pageid|marker
 ### apply —— 回写
 
 ```bash
-python mcwfix.py apply --name 26.4 --site live [--only ...] [--limit N]
+python mcwfix.py apply --name 26.4-26.70 --site live [--only ...] [--limit N]
                        [--sort default|unicode|pageid|random|markers] [--reverse] [--seed S]
                        [--confirm] [--summary "摘要，支持 {batch} {title}"] [--yes]
                        [--allow-create] [--bot] [--interval 1.0]
@@ -332,10 +341,10 @@ python mcwfix.py apply --name 26.4 --site live [--only ...] [--limit N]
 | `random` | 固定种子打散（见下） |
 
 ```bash
-python mcwfix.py apply --name 26.4 --site live --sort markers --yes
-python mcwfix.py apply --name 26.4 --site live --sort unicode --reverse --yes   # 码点降序
-python mcwfix.py apply --name 26.4 --site live --sort random --limit 20 --yes   # 固定种子前 20 页
-python mcwfix.py apply --name 26.4 --site live --sort random --seed 2026 --yes  # 换个种子
+python mcwfix.py apply --name 26.4-26.70 --site live --sort markers --yes
+python mcwfix.py apply --name 26.4-26.70 --site live --sort unicode --reverse --yes   # 码点降序
+python mcwfix.py apply --name 26.4-26.70 --site live --sort random --limit 20 --yes   # 固定种子前 20 页
+python mcwfix.py apply --name 26.4-26.70 --site live --sort random --seed 2026 --yes  # 换个种子
 ```
 
 - `--reverse` 把上面任一结果整体倒序；`--sort markers --reverse` 即标记数从少到多。
@@ -379,9 +388,9 @@ python mcwfix.py apply --name 26.4 --site live --sort random --seed 2026 --yes  
 ### sandbox —— 在主站试验页验证链路
 
 ```bash
-python mcwfix.py sandbox --name 26.4 --page 亡灵生物 --site live            # dry-run
-python mcwfix.py sandbox --name 26.4 --page 亡灵生物 --site live --yes
-python mcwfix.py sandbox --name 26.4 --page 亡灵生物 --site live --text "一小段话" --yes
+python mcwfix.py sandbox --name 26.4-26.70 --page 亡灵生物 --site live            # dry-run
+python mcwfix.py sandbox --name 26.4-26.70 --page 亡灵生物 --site live --yes
+python mcwfix.py sandbox --name 26.4-26.70 --page 亡灵生物 --site live --text "一小段话" --yes
 ```
 
 - `--site` 必填（只有 `live`），和 `apply` 一样要求登录。
@@ -553,13 +562,13 @@ mcw-update-updater/
 
 ```bash
 # 在线：发布前基线 → wiki 当前最新修订（不限定改动人）
-python mcwfix.py review --name 26.4 --since 2026-12-08T16:00:00Z
+python mcwfix.py review --name 26.4-26.70 --since 2026-12-08T16:00:00Z
 
 # 指定基线快照（check-*.json 里的 cur_revid or base_revid，按 revids 50 个/批取内容）
-python mcwfix.py review --name 26.4 --baseline-from-check check-20261208-235828.json
+python mcwfix.py review --name 26.4-26.70 --baseline-from-check check-20261208-235828.json
 
 # 离线：只比较本地 base/ → pages/（不联网；已 apply 的页 base 已推进，diff 为空）
-python mcwfix.py review --name 26.4 --local
+python mcwfix.py review --name 26.4-26.70 --local
 
 # 常用选项
 [--only 页面A 页面B] [--limit N] [--released "2026-d4" | "JE 26.4,BE 26.70"]
